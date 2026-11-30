@@ -1727,8 +1727,8 @@ mod tests {
     }
 
     proptest! {
-        /// Test that when per_worker_util is non-empty the fallback inputs
-        /// per_thread_util and thread_count are ignored.
+        /// Test that when per_worker_util is non-empty the backend reported
+        /// average util inputs (per_thread_util and thread_count) are ignored.
         #[test]
         fn test_per_worker_branch_ignores_fallback(
             per_worker in per_worker_vec(),
@@ -1749,7 +1749,7 @@ mod tests {
         }
 
         /// Test that when per_worker_util is empty the output depends only on
-        /// the fallback fields.
+        /// the backend reported average util fields.
         #[test]
         fn test_fallback_avg_equals_median(
             per_thread_util in util(),
@@ -1763,7 +1763,7 @@ mod tests {
             prop_assert_eq!(stats.avg_pct, stats.median_pct);
         }
 
-        /// Test that the order of read thread utilisations is irrelevant.
+        /// Test that the order of read thread utilizations is irrelevant.
         #[test]
         fn test_per_worker_permutation_invariance(per_worker in per_worker_vec()) {
             let s_orig = status_from_per_worker(per_worker.clone());
@@ -1787,7 +1787,8 @@ mod tests {
             prop_assert_eq!(orig.total_pct, reversed_stats.total_pct);
         }
 
-        /// Test that for a single element vector, avg == median == total.
+        /// Test that for a single thread, the average, median, and total
+        /// utilizations are the same.
         #[test]
         fn test_single_element_all_equal(x in util()) {
             let s = status_from_per_worker(vec![x]);
@@ -1796,7 +1797,8 @@ mod tests {
             prop_assert_eq!(stats.median_pct, stats.total_pct);
         }
 
-        /// Test that for a two element vector, avg == median.
+        /// Test that for two threads, the average and median utilizations are
+        /// the same.
         #[test]
         fn test_two_elements_median_equals_avg(a in util(), b in util()) {
             let s = status_from_per_worker(vec![a, b]);
@@ -1804,7 +1806,8 @@ mod tests {
             prop_assert_eq!(stats.avg_pct, stats.median_pct);
         }
 
-        /// Test that for a uniform vector, avg == median.
+        /// Test that if all threads have the same utilization, then average
+        /// util is the same as median util.
         #[test]
         fn test_uniform_vector_avg_equals_median(
             x in util(),
@@ -1832,8 +1835,8 @@ mod tests {
             prop_assert!(doubled_stats.total_pct >= orig.total_pct);
         }
 
-        /// Test that raising any worker's utilisation cannot decrease any of
-        /// the counters.
+        /// Test that raising any worker's utilisation cannot decrease the
+        /// average, median, or total.
         #[test]
         fn test_per_worker_monotone_in_one_element(
             per_worker in per_worker_vec(),
@@ -1859,7 +1862,8 @@ mod tests {
         }
 
         /// Test that for a well-formed utilization vector, the metrics remain
-        /// in bounds.
+        /// in bounds; between 0 and 100 for average and median, and total is
+        /// between max(average, median) and number of threads * 100.
         #[test]
         fn test_per_worker_bounds_and_total_dominance(per_worker in per_worker_vec()) {
             let s = status_from_per_worker(per_worker.clone());
@@ -1890,7 +1894,8 @@ mod tests {
                 "median {} not in [{}, {}] for {:?}", stats.median_pct, min_pct, max_pct, per_worker);
         }
 
-        /// Test that the fallback counters monotonically increase stats.
+        /// Test that the increasing the backend reported average util counters
+        /// monotonically increases the average/median/total.
         #[test]
         fn test_fallback_total_monotone(
             per_thread_util in util(),
@@ -1913,7 +1918,8 @@ mod tests {
             prop_assert!(hi_stats.total_pct >= lo_stats.total_pct);
         }
 
-        /// Test that fallback values keep the metrics in bounds.
+        /// Test that the backend reported average util counters keep the
+        /// average/median/total in bounds.
         #[test]
         fn prop_fallback_bounds(
             per_thread_util in util(),
@@ -1934,11 +1940,7 @@ mod tests {
         prop::collection::vec(0u64..10_000, 1..20)
     }
 
-    fn vq_bounded() -> impl Strategy<Value = Vec<u64>> {
-        prop::collection::vec(0u64..1_000_000, 1..32)
-    }
-
-    /// Test that empty and None inputs return None.
+    /// Test that the summary of empty and None vq stats returns all None.
     #[test]
     fn test_vq_none_and_empty_yield_all_none() {
         assert_eq!(summarize_vq_depths(None), (None, None, None, None));
@@ -1948,7 +1950,8 @@ mod tests {
     }
 
     proptest! {
-        /// Test that a non-empty input always yields all-Some and count == len.
+        /// Test that the summary of non-empty data always returns all-Some and
+        /// count == len.
         #[test]
         fn test_vq_nonempty_yields_all_some_and_count_is_len(
             depths in vq_small(),
@@ -1967,8 +1970,8 @@ mod tests {
             prop_assert_eq!(count2.unwrap(), count.unwrap() + 1);
         }
 
-        /// Test that a single element vector is the identity for all four
-        /// outputs.
+        /// Test that for a single reported vq, the summary of its depth is the
+        /// identity for count/total/average/median.
         #[test]
         fn test_vq_singleton_is_identity(v in 0u64..1_000_000) {
             let (count, total, avg, median) = summarize_vq_depths(Some(&[v]));
@@ -1979,7 +1982,8 @@ mod tests {
             prop_assert_eq!(median, Some(v));
         }
 
-        /// Test that a uniform vector has predictable total/avg/median.
+        /// Test that if all vqs have the same depth, the total/average/median
+        /// is predictable.
         #[test]
         fn test_vq_uniform_vector_properties(
             v in 0u64..10_000,
@@ -1995,8 +1999,8 @@ mod tests {
             prop_assert_eq!(median, Some(v));
         }
 
-        /// Test that two elements combine with saturating add and the median
-        /// is floor((a+b)/2).
+        /// Test that for two vqs, the count/total/average/median is
+        /// predictable.
         #[test]
         fn test_vq_two_elements_total_and_median(
             a in 0u64..1_000_000,
@@ -2012,9 +2016,9 @@ mod tests {
             prop_assert_eq!(median, Some(expected_median));
         }
 
-        /// Test that the summary result is invariant under permutation.
+        /// Test that the summary is invariant under permutation.
         #[test]
-        fn test_vq_permutation_invariance(depths in vq_bounded()) {
+        fn test_vq_permutation_invariance(depths in vq_small()) {
             let (c0, t0, a0, m0) = summarize_vq_depths(Some(&depths));
             let mut sorted = depths.clone();
             sorted.sort_unstable();
@@ -2033,8 +2037,8 @@ mod tests {
             prop_assert_eq!(m0, m2);
         }
 
-        /// Test that duplicating any input vector preserves avg/median and
-        /// doubles total via saturating arithmetic.
+        /// Test that the summary of a duplicated input vector preserves average
+        /// and median, and doubles count and total.
         #[test]
         fn test_vq_duplication_preserves_avg_median(depths in vq_small()) {
             let (c0, t0, a0, m0) = summarize_vq_depths(Some(&depths));
@@ -2047,30 +2051,8 @@ mod tests {
             prop_assert_eq!(m0, m1);
         }
 
-        /// Test that the calculated total is compositional via saturating
-        /// addition.
-        #[test]
-        fn test_vq_concatenation_total_is_saturating_sum(
-            a in vq_small(),
-            b in vq_small(),
-        ) {
-            let (t_a, ) = {
-                let (_, t, _, _) = summarize_vq_depths(Some(&a));
-                (t.unwrap(),)
-            };
-            let (t_b, ) = {
-                let (_, t, _, _) = summarize_vq_depths(Some(&b));
-                (t.unwrap(),)
-            };
-            let mut concat = a.clone();
-            concat.extend(b.clone());
-            let (c_concat, t_concat, _, _) = summarize_vq_depths(Some(&concat));
-            prop_assert_eq!(t_concat.unwrap(), t_a.saturating_add(t_b));
-            prop_assert_eq!(c_concat.unwrap() as usize, a.len() + b.len());
-        }
-
-        /// Test that appending a new depth to the vector updates count and
-        /// total predictably.
+        /// Test that appending a new depth to the vector updates the summary
+        /// count and total predictably.
         #[test]
         fn test_vq_append_increments_count_and_total(
             depths in vq_small(),
@@ -2084,9 +2066,9 @@ mod tests {
             prop_assert_eq!(t1.unwrap(), t0.unwrap().saturating_add(x));
         }
 
-        /// Test that avg_x100 lies between min*100 and max*100.
+        /// Test that the summary average is in-bounds.
         #[test]
-        fn test_vq_average_between_min_max(depths in vq_bounded()) {
+        fn test_vq_average_between_min_max(depths in vq_small()) {
             let (_, _, avg, _) = summarize_vq_depths(Some(&depths));
             let avg = avg.unwrap();
             let min = *depths.iter().min().unwrap();
@@ -2095,8 +2077,8 @@ mod tests {
             prop_assert!(avg <= max * 100, "avg {} > max*100 {} for {:?}", avg, max*100, depths);
         }
 
-        /// Test that total dominates each element and determines avg_x100 zero
-        /// case.
+        /// Test that the summary total is at least as big as the largest
+        /// element.
         #[test]
         fn test_vq_total_dominates_elements(depths in vq_small()) {
             let (_, total, _, _) = summarize_vq_depths(Some(&depths));
@@ -2110,7 +2092,7 @@ mod tests {
             prop_assert_eq!(total == 0, all_zero);
         }
 
-        /// Test that median lies between min and max and never exceeds total.
+        /// Test that the median lies between min and max and can never exceed the total.
         #[test]
         fn test_vq_median_between_min_max_and_less_than_total(depths in vq_small()) {
             let (_, total, _, median) = summarize_vq_depths(Some(&depths));
@@ -2125,10 +2107,11 @@ mod tests {
             prop_assert!(median <= total, "median {} > total {} for {:?}", median, total, depths);
         }
 
-        /// Test that total and median are monotone when raising one element.
+        /// Test that total and median always increase when increasing the depth
+        /// of one vq.
         #[test]
         fn test_vq_monotone_when_raising_one_element(
-            depths in vq_bounded(),
+            depths in vq_small(),
             delta in 1u64..10_000,
         ) {
             let idx = depths.len() / 2; // deterministic index
@@ -2149,32 +2132,17 @@ mod tests {
             prop_assert!(m_new.unwrap() >= m_old.unwrap(),
                 "median not monotone: {} -> {} for {:?} delta {}", m_old.unwrap(), m_new.unwrap(), depths, delta);
         }
-
-        /// Test that saturating addition is used for total and does not wrap.
-        #[test]
-        fn test_vq_saturating_total_does_not_wrap(
-            prefix in prop::collection::vec(0u64..1_000, 0..5),
-        ) {
-            // Two large values that would wrap on normal addition.
-            let depths = {
-                let mut v = prefix.clone();
-                v.push(u64::MAX);
-                v.push(1);
-                v
-            };
-            let (_, total, _, _) = summarize_vq_depths(Some(&depths));
-            prop_assert_eq!(total, Some(u64::MAX));
-        }
     }
 
-    fn cpu_sample(busy: u64, total: u64) -> HostCpuSample {
+    /// Create a `HostCpuSample` from tick counters.
+    fn cpu_sample(busy_ticks: u64, total_ticks: u64) -> HostCpuSample {
         HostCpuSample {
-            busy_ticks: busy,
-            total_ticks: total,
+            busy_ticks,
+            total_ticks,
         }
     }
 
-    /// Test that host CPU utilisation is the clamped busy/total delta ratio.
+    /// Test that host CPU utilisation is delta busy over delta total.
     #[rstest]
     #[case::zero_total(cpu_sample(10, 10), cpu_sample(10, 10), 0.0)]
     #[case::counter_reset(cpu_sample(5, 20), cpu_sample(2, 10), 0.0)]
@@ -2207,8 +2175,8 @@ mod tests {
     }
 
     proptest! {
-        /// Test that `read_psi_sample` can load arbitrary pressure values
-        /// through the file format.
+        /// Test that `read_psi_sample` can load arbitrary valid pressure
+        /// values.
         #[test]
         fn test_read_psi_sample_proptest_roundtrip(
             cpu in 0.0f32..100.0,

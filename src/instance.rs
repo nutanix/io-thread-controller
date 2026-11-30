@@ -989,8 +989,8 @@ mod tests {
             prop_assert_eq!(status.previous_write_bytes_total, write_bytes);
         }
 
-        /// Test that zero elapsed time and backwards time both leave rates
-        /// untouched (elapsed_ns == 0), while bookkeeping still advances.
+        /// Test that zero elapsed time and decreasing time counter both leave
+        /// rates untouched (elapsed_ns == 0), while bookkeeping still advances.
         #[test]
         fn test_zero_elapsed_leaves_rates_untouched(
             prev_read in any::<u64>(),
