@@ -9,12 +9,14 @@
 //! `TempDir` which `Path`s will implicitly treat as their root and can use as
 //! their working directories.
 
-use std::{cell::RefCell, path::PathBuf};
+use std::{cell::RefCell, fs};
 
 use rstest::fixture;
 
+use crate::path::Path;
+
 thread_local! {
-    pub static ROOT_OVERRIDE: RefCell<Option<PathBuf>> = const { RefCell::new(None) };
+    pub static ROOT_OVERRIDE: RefCell<Option<std::path::PathBuf>> = const { RefCell::new(None) };
 }
 
 /// Scoped root override for tests that access absolute paths through
@@ -23,7 +25,17 @@ pub(crate) struct RootOverride {
     previous: Option<std::path::PathBuf>,
 }
 
+impl RootOverride {
+    /// Override the root used by new `crate::path::Path`s on the current test
+    /// thread. Any new absolute `Path`s will start with `"{root}/"`.
+    fn new(root: impl Into<std::path::PathBuf>) -> Self {
+        let previous = ROOT_OVERRIDE.with(|slot| slot.replace(Some(root.into())));
+        Self { previous }
+    }
+}
+
 impl Drop for RootOverride {
+    /// Restore the per-thread override with the previous value.
     fn drop(&mut self) {
         ROOT_OVERRIDE.with(|root| {
             root.replace(self.previous.take());
@@ -31,42 +43,39 @@ impl Drop for RootOverride {
     }
 }
 
-/// Override the root used by new `crate::path::Path`s on the current test
-/// thread. Any new absolute `Path`s will start with `"{root}/"`.
-fn override_root(root: impl Into<PathBuf>) -> RootOverride {
-    let previous = ROOT_OVERRIDE.with(|slot| slot.replace(Some(root.into())));
-    RootOverride { previous }
-}
-
 /// Temporary mock root installed as the current test thread's
 /// `crate::util::Path` prefix.
 pub(crate) struct MockDir {
-    path: std::path::PathBuf,
+    /// Resets per-thread override on drop.
     _root_override: RootOverride,
-    _dir: tempfile::TempDir,
+    /// Delete FS dir on drop.
+    dir: tempfile::TempDir,
 }
 
 impl MockDir {
+    /// Create a new tempdir based `MockDir` and set the per-thread override.
     pub(crate) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_path_buf();
-        let root_override = override_root(&path);
+        let root_override = RootOverride::new(&path);
         Self {
-            path,
             _root_override: root_override,
-            _dir: dir,
+            dir,
         }
     }
 
-    /// Populate mock `/proc/<pid>/stat` for the current process so reads don't
-    /// fail with ENOENT and have the file contain data of the right shape.
+    /// Populate mock `/proc/<pid>/stat` for the current process.
     pub(crate) fn populate_mock_proc(&self) {
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{}/stat", std::process::id())) {
-            let mock_stat = crate::path::Path::new(&format!("/proc/{}/stat", std::process::id()));
-            if let Some(parent) = mock_stat.parent() {
-                let _ = std::fs::create_dir_all(parent);
-                let _ = std::fs::write(&mock_stat, stat);
-            }
+        let id = std::process::id();
+
+        let stat = Path::new(&format!("/proc/{id}/stat"));
+        let content = format!(
+            "{id} (cat) R 25857 25867 25857 34816 25867 4194304 87 0 0 0 0 0 0 0 20 0 1 0 374520 8642560 461 18446744073709551615 102306264633344 102306264650929 140726966597728 0 0 0 0 0 0 0 0 0 17 4 0 0 0 0 0 102306264664720 102306264666216 102306407137280 140726966604044 140726966604064 140726966604064 140726966607851 0"
+        );
+
+        if let Some(parent) = stat.parent() {
+            let _ = fs::create_dir_all(parent);
+            let _ = fs::write(&stat, content);
         }
     }
 }
@@ -99,8 +108,11 @@ mod tests {
     #[rstest]
     fn test_mockdir_modifies_util_paths(mockdir: MockDir) {
         let util_path = Path::from("/etc/passwd");
-        assert_ne!(mockdir.path, std::path::Path::new("/"));
-        assert_eq!(util_path.to_path_buf(), mockdir.path.join("etc/passwd"));
+        assert_ne!(mockdir.dir.path(), std::path::Path::new("/"));
+        assert_eq!(
+            util_path.to_path_buf(),
+            mockdir.dir.path().join("etc/passwd")
+        );
     }
 
     /// Ensure paths created before a new `MockDir` are not prefixed with its
@@ -112,11 +124,20 @@ mod tests {
         let util_path = Path::from("/etc/passwd");
 
         let mockdir = MockDir::new();
-        assert_ne!(util_path.to_path_buf(), mockdir.path.join("etc/passwd"));
+        assert_ne!(
+            util_path.to_path_buf(),
+            mockdir.dir.path().join("etc/passwd")
+        );
     }
 
     /// Ensure once a `MockDir` goes out of scope the effective root is
     /// restored.
+    // TODO how to prevent reversion corruption when dropped out of order?
+    //   * panic when recursively created?
+    //   * weird lifetime solution?
+    //   * explicit linked list?
+    // We should come up with a proper solution if/when the path stuff is
+    // extracted into another crate.
     #[test]
     fn test_mockdir_reverts_on_drop() {
         let _outer = MockDir::new();
