@@ -1600,21 +1600,28 @@ mod tests {
         /// of threads.
         #[test]
         fn test_prop_validation_polls_increase_with_target_thread_count(
+            base_polls in 0u32..20,
+            per_thread_polls in 0u32..10,
             target_a in 0u32..1_000,
             target_b in 0u32..1_000,
         ) {
             prop_assume!(target_a != target_b);
 
             let engine = new_engine(ThresholdConfig {
-                scale_validation_delay_secs: polls(2),
-                scale_validation_delay_per_thread_secs: polls(3),
+                scale_validation_delay_secs: polls(base_polls as u64),
+                scale_validation_delay_per_thread_secs: polls(per_thread_polls as u64),
                 ..Default::default()
             });
 
             let polls_a = engine.validation_sample_polls(target_a);
             let polls_b = engine.validation_sample_polls(target_b);
 
-            if target_a > target_b {
+            prop_assert_eq!(polls_a, base_polls + per_thread_polls * target_a);
+            prop_assert_eq!(polls_b, base_polls + per_thread_polls * target_b);
+
+            if per_thread_polls == 0 {
+                prop_assert_eq!(polls_a, polls_b);
+            } else if target_a > target_b {
                 prop_assert!(polls_a > polls_b);
             } else {
                 prop_assert!(polls_a < polls_b);
