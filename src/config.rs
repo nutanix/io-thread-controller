@@ -369,14 +369,13 @@ mod tests {
     use super::*;
     use crate::test::{MockDir, mockdir::mockdir};
 
-    /// Generate a string which resembles a relative unix path.
+    /// Generate a string which resembles a unix path: text separated by `/`.
+    /// For example: `/etc/passwd` or `src/`
     fn arb_path_string() -> impl Strategy<Value = String> {
-        prop_oneof![
-            "[a-z0-9]{1,8}(/[a-z0-9]{1,8}){0,2}",
-            "[a-z0-9]{1,8}(/[a-z0-9]{1,8}){0,2}".prop_map(|tail| format!("/{tail}")),
-        ]
+        "/?[a-z0-9]{1,8}(/[a-z0-9]{1,8}){0,2}"
     }
 
+    /// An `f64` between -10 and 10 with two decimal places.
     fn reasonable_f64() -> impl Strategy<Value = f64> {
         (-1000..=1000).prop_map(|i| i as f64 / 100.0)
     }
