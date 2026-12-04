@@ -565,6 +565,9 @@ pub struct InstancePerfSample {
     pub write_latency_us: Option<SnapshotLatency>,
     /// In-flight depth for each backend virtqueue.
     pub per_vq_depth: Option<Vec<u64>>,
+    /// SCSI-device generation. Frodo increments it when a target's counters
+    /// restart. Backends that do not report one leave this at 0.
+    pub io_generation: u64,
 }
 
 impl InstancePerfSample {
