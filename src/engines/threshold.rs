@@ -10,6 +10,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use tracing::{debug, info};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -303,6 +304,9 @@ struct InstanceState {
     /// Scale-downs reverted by validation since the last kept scale-down or
     /// applied scale-up.
     consecutive_failed_downs: u32,
+    /// Last SCSI generation seen for this VM. `None` until the first sample,
+    /// which is stored and is not a reset.
+    io_generation: Option<u64>,
 }
 
 impl InstanceState {
@@ -317,6 +321,7 @@ impl InstanceState {
             post_revert_up_hold: None,
             consecutive_failed_ups: 0,
             consecutive_failed_downs: 0,
+            io_generation: None,
         }
     }
 
@@ -340,6 +345,7 @@ impl InstanceState {
 
     /// Begin a new baseline window after settlement (or a non-validated scale).
     fn reset_baseline_window(&mut self, start: IoSample) {
+        debug!("{}", format!("reset baseline window to {:?}", start));
         self.baseline_window_start = Some(start);
         self.current_baseline_iops = 0;
     }
@@ -428,6 +434,78 @@ impl InstanceState {
             }
         }
     }
+
+    /// Record a metric generation. A change drops I/O judgements that cross it.
+    ///
+    /// Returns whether this sample is a new generation. The first sample is
+    /// stored and is not a change. On a change the applied thread count remains
+    /// as-is: an in-progress validation is discarded without a revert and
+    /// without clearing or incrementing either failure streak, and a
+    /// scale-up hold doesn't start. The baseline window is replaced with
+    /// `sample` and its rate is 0, except during the grace period, where
+    /// only the generation is recorded so recovery can anchor on a later
+    /// sample. An in-progress recovery measurement restarts at `sample` for
+    /// `recovery_polls` without leaving the hold.
+    fn record_io_generation(
+        &mut self,
+        generation: u64,
+        sample: IoSample,
+        recovery_polls: u32,
+    ) -> bool {
+        match self.io_generation {
+            // Initialise the generation if there's isn't one.
+            None => {
+                self.io_generation = Some(generation);
+                false
+            }
+
+            // Ignore if it's the same (common case).
+            Some(previous) if previous == generation => false,
+
+            // A new generation, record it.
+            Some(_) => {
+                self.io_generation = Some(generation);
+
+                // Clear any pending validation. This means that a scale operation under
+                // validation won't be validated and will be kept. However, this
+                // isn't a clear pass: the failure streak is not cleared. This
+                // unverified scale operation may be reverted anyway in the next
+                // poll if needed.
+                self.pending_validation = None;
+
+                match self.post_revert_up_hold {
+                    // Replace the post-revert up hold with the new one.
+                    None => self.reset_baseline_window(sample),
+
+                    Some(PostRevertUpHold::Recovery { .. }) => {
+                        self.reset_baseline_window(sample);
+
+                        // Restart recovery instead of simply continuing the previous one: I/O
+                        // counts from this poll until the end of the recovery period can be lower
+                        // if a disk was detached and its I/O counters were subtracted from the
+                        // total I/O count. Since the starting and ending I/O counters are
+                        // subtracted at the end of the recovery window to
+                        // establish the baseline, the baseline can come out
+                        // artificially low. The downside of resetting the
+                        // recovery on each I/O generation changes is that if
+                        // I/O generation changes at least once every
+                        // recovery_polls the recovery will constantly reset and never converge.
+                        // I/O generation changes (disk attach/detach) are extremenly infrequent
+                        // events so this is probably fine.
+                        self.post_revert_up_hold = Some(PostRevertUpHold::Recovery {
+                            polls_remaining: recovery_polls,
+                            window_start: sample,
+                        });
+                    }
+
+                    // If we're in the grace period we're ignoring the baseline anyway, so we don't
+                    // need to update anything.
+                    Some(PostRevertUpHold::Grace { .. }) => {}
+                }
+                true
+            }
+        }
+    }
 }
 
 /// Average ops/sec between two cumulative counter samples.
@@ -501,6 +579,32 @@ impl ThresholdEngine {
         )
     }
 
+    /// Threads needed to carry `total_load` at the scale-up threshold, at least
+    /// one.
+    ///
+    /// This is `ceil(total_load / scale_up_threshold)`.
+    fn threads_for_load(&self, total_load: f64) -> u32 {
+        (total_load / self.cfg.scale_up_threshold)
+            .ceil()
+            .clamp(1.0, f64::from(u32::MAX)) as u32
+    }
+
+    /// Per-thread utilisation halfway inside the range that keeps
+    /// `thread_count`.
+    ///
+    /// [`Self::threads_for_load`] is `ceil(util * thread_count /
+    /// scale_up_threshold)`. That stays `thread_count` when `util` is above
+    /// `(thread_count - 1) * scale_up_threshold / thread_count`. Scale-up needs
+    /// `util` strictly above the scale-up threshold. The midpoint makes the
+    /// ceiling's argument `thread_count - 0.5`.
+    #[cfg(test)]
+    fn holding_util(&self, thread_count: u32) -> f64 {
+        let scale_up = self.cfg.scale_up_threshold;
+        let threads = f64::from(thread_count.max(1));
+        let above_scale_down = f64::from(thread_count.saturating_sub(1)) * scale_up / threads;
+        (above_scale_down + scale_up) / 2.0
+    }
+
     /// Calculate the smallest pool that keeps average load at the up threshold.
     fn scale_down_target(
         &self,
@@ -509,10 +613,7 @@ impl ThresholdEngine {
         min_thread_count: u32,
     ) -> u32 {
         let total_load = per_thread_util * f64::from(thread_count);
-        let required = (total_load / self.cfg.scale_up_threshold)
-            .ceil()
-            .clamp(1.0, f64::from(u32::MAX)) as u32;
-        let target = required.max(min_thread_count);
+        let target = self.threads_for_load(total_load).max(min_thread_count);
         if target >= thread_count {
             return thread_count;
         }
@@ -627,7 +728,7 @@ fn log_performance_revert(
     } else {
         (observed_iops as f64 - baseline_iops as f64) * 100.0 / baseline_iops as f64
     };
-    tracing::info!(
+    info!(
         target: "engine",
         vm = %instance_id,
         action = "revert",
@@ -724,15 +825,14 @@ impl ScalingEngine for ThresholdEngine {
     }
 
     async fn evaluate(&self, instance: &Arc<Instance>, context: &EngineTickContext) -> ScaleAction {
-        let (per_thread_util, thread_count, io_count_total, throttled_recently) = {
+        let (per_thread_util, thread_count, io_count_total, io_generation, throttled_recently) = {
             let status = instance.status.read().await;
+            let perf = status.perf.as_ref();
             (
                 status.per_thread_util,
                 status.thread_count,
-                match &status.perf {
-                    Some(perf) => perf.total_io_count(),
-                    None => 0,
-                },
+                perf.map(|perf| perf.total_io_count()).unwrap_or(0),
+                perf.map(|perf| perf.io_generation).unwrap_or(0),
                 status.throttled_usec_delta > 0,
             )
         };
@@ -747,6 +847,37 @@ impl ScalingEngine for ThresholdEngine {
             io_count: io_count_total,
             at: context.now,
         };
+
+        if instance_state.record_io_generation(
+            io_generation,
+            sample,
+            self.polls.post_revert_up_recovery,
+        ) {
+            if down_target < thread_count {
+                instance_state.low_util_polls += 1;
+            } else {
+                instance_state.low_util_polls = 0;
+            }
+
+            // We must return early here for the following reasons:
+            //
+            // 1. a scale up/down may legitimately happen but we just've reset the baseline
+            //    to 0 IOPS so the controller use this 0 IOPS as the baseline for
+            //    validation, which is wrong.
+            // 2. If the instance was establishing a new baseline after a failed scale up,
+            //    record_io_generation() will have reset the recovery window but
+            //    advance_post_revert_up_hold() will decrease the polls_remaining in this
+            //    poll while it's supposed to do so in the next one (we'll do one less poll
+            //    than expected if we don't return here). (We could add 1 to polls_remaining
+            //    to account for the extra decrement, but we still have to return for case
+            //    1.)
+            //
+            // If the instance was in the grace period after a reverted scale up, by
+            // returning early we effectively give it one extra poll, which is
+            // harmless. FIXME even though it's harmless it may make reasoning
+            // trickier, considering fixing it.
+            return ScaleAction::None;
+        }
 
         if let Some(mut pending) = instance_state.pending_validation.take() {
             if pending.polls_remaining > 0 {
@@ -1018,16 +1149,28 @@ mod tests {
         }
     }
 
+    /// Store the current thread count, per-thread CPU utilisation, and
+    /// cumulative completed read count on `instance` for the next engine
+    /// evaluation. Write and other I/O counts are remain the same. This
+    /// function simulates the controller refreshing an instance and getting
+    /// the new state (stats/counters) between two polls.
     async fn set_observation(
         instance: &Arc<Instance>,
         thread_count: u32,
         per_thread_util: f64,
-        io_count: u64,
+        read_io_count: u64,
     ) {
         let mut status = instance.status.write().await;
         status.thread_count = thread_count;
         status.per_thread_util = per_thread_util;
-        status.perf.as_mut().unwrap().read_io_count = io_count;
+        status.perf.as_mut().unwrap().read_io_count = read_io_count;
+    }
+
+    /// Store the SCSI generation on `instance`. Other perf fields stay as they
+    /// are, including the completed-read count written by [`set_observation`].
+    async fn set_io_generation(instance: &Arc<Instance>, io_generation: u64) {
+        let mut status = instance.status.write().await;
+        status.perf.as_mut().unwrap().io_generation = io_generation;
     }
 
     /// Establish a baseline window of `baseline_iops` ops/sec ending at `t1`.
@@ -1052,6 +1195,135 @@ mod tests {
             engine.evaluate(instance, &context_at(t1)).await,
             ScaleAction::None
         );
+    }
+
+    /// Helper function that simulates the engine evaluating an Instance between
+    /// two ticks. The starting read I/O count is `start_read_io_count` and
+    /// one second later the second sample is `end_read_io_count`.
+    /// Per-thread utilisation is [`ThresholdEngine::holding_util`] for
+    /// `thread_count`, so the engine holds.
+    ///
+    /// Returns that second instant.
+    async fn seed_io_window(
+        engine: &ThresholdEngine,
+        instance: &Arc<Instance>,
+        thread_count: u32,
+        start_read_io_count: u64,
+        end_read_io_count: u64,
+        t0: Instant,
+    ) -> Instant {
+        // add the instance to the engine
+        engine.on_instance_added(instance).await;
+
+        let steady_util = engine.holding_util(thread_count);
+        // The first total is only a start. One second later the engine subtracts
+        // it from the second total and remembers that completed-read rate.
+        set_observation(instance, thread_count, steady_util, start_read_io_count).await;
+        assert_eq!(
+            engine.evaluate(instance, &context_at(t0)).await,
+            ScaleAction::None
+        );
+        let t1 = t0 + Duration::from_secs(1);
+        set_observation(instance, thread_count, steady_util, end_read_io_count).await;
+        assert_eq!(
+            engine.evaluate(instance, &context_at(t1)).await,
+            ScaleAction::None
+        );
+        t1
+    }
+
+    /// A VM's decision inputs, copied out of the engine so a test can assert
+    /// them after the engine lock is released.
+    struct IoDecisionState {
+        /// Remembered completed-I/O rate, in operations per second, for the
+        /// open baseline window. Zero until that window has two samples.
+        baseline_iops: u64,
+
+        /// Cumulative completed-I/O count at the start of the baseline window.
+        /// `None` when that window is absent, including while a scale-up hold
+        /// has cleared it.
+        window_start_count: Option<u64>,
+
+        /// Scale-ups reverted by validation since the last kept scale-up or
+        /// applied scale-down.
+        failed_ups: u32,
+
+        /// Scale-downs reverted by validation since the last kept scale-down
+        /// or applied scale-up.
+        failed_downs: u32,
+
+        /// Consecutive polls on which the pool is larger than the scale-down
+        /// target.
+        low_util_polls: u32,
+
+        /// Whether scale-up is held after a reverted scale-up, through the
+        /// settle period and the following baseline measurement.
+        holding_scale_up: bool,
+
+        /// Whether a scale action is still waiting for its performance check.
+        validating: bool,
+
+        /// Polls left in the post-revert hold. `None` when scale-up is not
+        /// held.
+        hold_polls_remaining: Option<u32>,
+
+        /// Completed-I/O count where the current recovery measurement opened.
+        /// `None` during grace, or when scale-up is not held.
+        recovery_window_start: Option<u64>,
+    }
+
+    /// Extract `id`'s decision inputs out of `engine`.
+    async fn io_decision_state(engine: &ThresholdEngine, id: &str) -> IoDecisionState {
+        let state = engine.state.lock().await;
+        let instance_state = state.get(id).expect("instance has engine state");
+        IoDecisionState {
+            baseline_iops: instance_state.current_baseline_iops,
+            window_start_count: instance_state
+                .baseline_window_start
+                .map(|sample| sample.io_count),
+            failed_ups: instance_state.consecutive_failed_ups,
+            failed_downs: instance_state.consecutive_failed_downs,
+            low_util_polls: instance_state.low_util_polls,
+            holding_scale_up: instance_state.post_revert_up_hold.is_some(),
+            validating: instance_state.pending_validation.is_some(),
+            hold_polls_remaining: match instance_state.post_revert_up_hold {
+                Some(PostRevertUpHold::Grace { polls_remaining })
+                | Some(PostRevertUpHold::Recovery {
+                    polls_remaining, ..
+                }) => Some(polls_remaining),
+                None => None,
+            },
+            recovery_window_start: match instance_state.post_revert_up_hold {
+                Some(PostRevertUpHold::Recovery { window_start, .. }) => {
+                    Some(window_start.io_count)
+                }
+                _ => None,
+            },
+        }
+    }
+
+    /// Creates an engine suitble for the counter-reset tests.
+    ///
+    /// `sustain_polls` is how many quiet polls a scale-down needs. The tests
+    /// need 2, so one idle poll is not enough, and a reverted scale-down would
+    /// raise that to 4.
+    /// `validation_polls` is the wait before an IOPS check. Zero judges on the
+    /// next poll, where the scale-down test drops the count. Two leaves the
+    /// scale-up test's drop inside the wait.
+    /// The scale-up threshold is 80% and both IOPS checks are 5%, so a busy
+    /// pool can scale and a collapsed rate can revert. A reverted scale-up
+    /// waits one poll, then measures a new baseline for two.
+    fn counter_reset_engine(sustain_polls: u64, validation_polls: u64) -> ThresholdEngine {
+        new_engine(ThresholdConfig {
+            scale_up_threshold: 0.8,
+            scale_up_min_gain: 0.05,
+            scale_down_revert_drop: 0.05,
+            scale_validation_delay_secs: polls(validation_polls),
+            scale_down_sustain_secs: polls(sustain_polls),
+            post_revert_up_grace_secs: polls(1),
+            post_revert_up_recovery_secs: polls(2),
+            ..Default::default()
+        })
     }
 
     /// Test that performance-revert log line includes VM id and the
@@ -1398,6 +1670,583 @@ mod tests {
             engine.evaluate(&instance, &context_at(t_validate)).await,
             ScaleAction::Revert(4)
         );
+    }
+
+    /// Tests that a generation change drops the remembered rate and doesn't
+    /// make a scale decision on that poll. The next poll measures only I/O
+    /// completed after the change.
+    #[rstest]
+    #[tokio::test]
+    async fn test_io_counter_reset_while_watching_does_not_scale(
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before a LUN detach removes part of the lifetime
+        /// total.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count once that LUN's lifetime has left the sum.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        // Arrange: a remembered rate, with utilisation high enough to scale up.
+        let engine = counter_reset_engine(2, 0);
+        let t0 = Instant::now();
+        let t1 = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+        let t_drop = t1 + Duration::from_secs(1);
+
+        // Act: the generation changes and the completed-read count goes backwards.
+        set_observation(&instance, 4, 0.9, IO_AFTER_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::None
+        );
+        // Assert: no scale, and the window restarts at the new total.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert_eq!(state.window_start_count, Some(IO_AFTER_DETACH));
+        assert_eq!(state.baseline_iops, 0);
+        assert!(!state.holding_scale_up);
+        assert_eq!(state.failed_ups, 0);
+        assert_eq!(state.failed_downs, 0);
+
+        // Act: one second of reads after the drop, still busy.
+        let t_next = t_drop + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.9, IO_AFTER_DETACH + 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_next)).await,
+            ScaleAction::Up(5)
+        );
+        // Assert: the scale-up uses the rate since the drop.
+        assert_eq!(
+            io_decision_state(&engine, &instance.id).await.baseline_iops,
+            1
+        );
+    }
+
+    /// Tests that a generation change during scale validation ends that
+    /// validation without a revert or a failure. The pool stays at the size
+    /// already applied.
+    ///
+    /// The scale-up cases wait two polls, so the drop lands while the check is
+    /// still counting. The scale-down case is judged on the drop itself, while
+    /// the threads are still busy, and the quiet-poll requirement stays at 2.
+    ///
+    /// The unverified scale is kept, but the next poll still scales from CPU
+    /// using the post-reset rate: further up when the pool stays busy, back
+    /// down when the extra thread only spreads the same load (0.56 on 5
+    /// threads is the 4-thread holding load), and back up when the smaller
+    /// pool is overloaded.
+    #[rstest]
+    #[case::scale_up(2, ScaleAction::Up(5), 0.9, ScaleAction::Up(6))]
+    #[case::scale_up_undone(2, ScaleAction::Up(5), 0.56, ScaleAction::Down(4))]
+    #[case::scale_down_undone(0, ScaleAction::Down(2), 0.95, ScaleAction::Up(3))]
+    #[tokio::test]
+    async fn test_io_counter_reset_during_validation_does_not_revert(
+        #[case] validation_polls: u64,
+        #[case] applied: ScaleAction,
+        #[case] per_thread_util: f64,
+        #[case] next_action: ScaleAction,
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before a LUN detach removes part of the lifetime
+        /// total.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count once that LUN's lifetime has left the sum.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        let thread_count = applied.target().unwrap();
+        // Arrange: a scale action waiting for its IOPS check.
+        let engine = counter_reset_engine(2, validation_polls);
+        let t0 = Instant::now();
+        let t_apply = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+        engine
+            .on_applied(
+                &instance.id,
+                AppliedOutcome::Success {
+                    action: applied,
+                    prev_thread_count: 4,
+                    prev_io_count_total: IO_BEFORE_DETACH,
+                    applied_at: t_apply,
+                },
+            )
+            .await;
+
+        // Act: the generation changes and the completed-read count goes backwards.
+        let t_drop = t_apply + Duration::from_secs(1);
+        set_observation(&instance, thread_count, per_thread_util, IO_AFTER_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::None
+        );
+        // Assert: validation ends with no revert and no failure.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(!state.validating);
+        assert!(!state.holding_scale_up);
+        assert_eq!(state.failed_ups, 0);
+        assert_eq!(state.failed_downs, 0);
+        assert_eq!(engine.scale_down_sustain_polls(state.failed_downs), 2);
+        assert_eq!(state.window_start_count, Some(IO_AFTER_DETACH));
+
+        // Act: one second of reads at the applied pool size.
+        let t_next = t_drop + Duration::from_secs(1);
+        set_observation(
+            &instance,
+            thread_count,
+            per_thread_util,
+            IO_AFTER_DETACH + 1,
+        )
+        .await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_next)).await,
+            next_action
+        );
+        // Assert: the scale uses the rate since the drop.
+        assert_eq!(
+            io_decision_state(&engine, &instance.id).await.baseline_iops,
+            1
+        );
+    }
+
+    /// Tests that a generation change during the post-revert baseline
+    /// measurement keeps scale-up blocked and starts that measurement over
+    /// from the new total. The hold and its failure streak stay.
+    #[rstest]
+    #[tokio::test]
+    async fn test_io_counter_reset_restarts_hold_baseline_measurement(
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before a LUN detach removes part of the lifetime
+        /// total.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count once that LUN's lifetime has left the sum.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        // Arrange: a reverted scale-up whose baseline measurement is underway.
+        let engine = counter_reset_engine(2, 0);
+        let t0 = Instant::now();
+        let t_apply = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+        engine
+            .on_applied(
+                &instance.id,
+                AppliedOutcome::Success {
+                    action: ScaleAction::Up(5),
+                    prev_thread_count: 4,
+                    prev_io_count_total: IO_BEFORE_DETACH,
+                    applied_at: t_apply,
+                },
+            )
+            .await;
+        set_observation(&instance, 5, 0.95, IO_BEFORE_DETACH + 1).await;
+        let t_revert = t_apply + Duration::from_secs(1);
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_revert)).await,
+            ScaleAction::Revert(4)
+        );
+        set_observation(&instance, 4, 0.95, IO_BEFORE_DETACH + 1).await;
+        assert_eq!(
+            engine
+                .evaluate(&instance, &context_at(t_revert + Duration::from_secs(1)))
+                .await,
+            ScaleAction::None
+        );
+        let t_anchor = t_revert + Duration::from_secs(2);
+        set_observation(&instance, 4, 0.95, IO_BEFORE_DETACH + 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_anchor)).await,
+            ScaleAction::None
+        );
+        assert!(
+            io_decision_state(&engine, &instance.id)
+                .await
+                .holding_scale_up
+        );
+
+        // Act: the generation changes during that measurement.
+        let t_drop = t_anchor + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::None
+        );
+        // Assert: scale-up stays held, and the measurement restarts at the new total.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(state.holding_scale_up);
+        assert_eq!(state.hold_polls_remaining, Some(2));
+        assert_eq!(state.recovery_window_start, Some(IO_AFTER_DETACH));
+        assert_eq!(state.failed_ups, 1);
+        assert_eq!(state.window_start_count, Some(IO_AFTER_DETACH));
+
+        // Act: the restarted measurement runs for its two polls.
+        let t_mid = t_drop + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH + 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_mid)).await,
+            ScaleAction::None
+        );
+        let t_done = t_mid + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH + 2).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_done)).await,
+            ScaleAction::Up(5)
+        );
+        // Assert: the hold ends and the scale-up uses the rate since the drop.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(!state.holding_scale_up);
+        assert_eq!(state.baseline_iops, 1);
+        assert_eq!(state.window_start_count, Some(IO_AFTER_DETACH));
+    }
+
+    /// Tests that a generation change does not scale down on that poll and
+    /// does not clear the quiet-poll count already accumulated.
+    #[rstest]
+    #[tokio::test]
+    async fn test_io_counter_reset_preserves_quiet_polls_and_does_not_scale_down(
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before a LUN detach removes part of the lifetime
+        /// total.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count once that LUN's lifetime has left the sum.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        // Arrange: one quiet poll toward a scale-down.
+        let engine = counter_reset_engine(2, 0);
+        engine.on_instance_added(&instance).await;
+        let t0 = Instant::now();
+
+        set_observation(&instance, 4, 0.0, IO_BEFORE_DETACH).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t0)).await,
+            ScaleAction::None
+        );
+        assert_eq!(
+            io_decision_state(&engine, &instance.id)
+                .await
+                .low_util_polls,
+            1
+        );
+
+        // Act: the generation changes while the threads stay idle.
+        let t_drop = t0 + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.0, IO_AFTER_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::None
+        );
+        // Assert: no scale-down, and the quiet-poll count is still there.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(state.low_util_polls >= 1);
+        assert_eq!(state.failed_downs, 0);
+
+        // Act: another idle poll after the drop.
+        let t_next = t_drop + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.0, IO_AFTER_DETACH).await;
+        // Assert: the quiet polls earn the scale-down.
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_next)).await,
+            ScaleAction::Down(2)
+        );
+    }
+
+    /// Tests that a generation change restarts the I/O window when the
+    /// completed-I/O count does not fall. That poll does not scale.
+    #[rstest]
+    #[tokio::test]
+    async fn test_io_counter_reset_when_count_does_not_fall_does_not_scale(
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before a same-slot swap. The swap's new I/O
+        /// covers the removed lifetime, so this total does not fall.
+        const IO_BEFORE_DETACH: u64 = 5;
+
+        let instance = instance.await;
+        // Arrange: a remembered rate, with utilisation high enough to scale up.
+        let engine = counter_reset_engine(2, 0);
+        let t0 = Instant::now();
+        let t1 = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+        let t_swap = t1 + Duration::from_secs(1);
+
+        // Act: only the generation changes.
+        set_observation(&instance, 4, 0.9, IO_BEFORE_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_swap)).await,
+            ScaleAction::None
+        );
+        // Assert: no scale, and the window restarts at this poll's total.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert_eq!(state.window_start_count, Some(IO_BEFORE_DETACH));
+        assert_eq!(state.baseline_iops, 0);
+        assert!(!state.holding_scale_up);
+
+        // Act: one second of reads after the swap, still busy.
+        let t_next = t_swap + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.9, IO_BEFORE_DETACH + 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_next)).await,
+            ScaleAction::Up(5)
+        );
+        // Assert: the scale-up uses the rate since the swap.
+        assert_eq!(
+            io_decision_state(&engine, &instance.id).await.baseline_iops,
+            1
+        );
+    }
+
+    /// Tests that abandoning validation on a generation change leaves both
+    /// failure streaks unchanged.
+    #[rstest]
+    #[case::scale_up(2, ScaleAction::Up(5), 0.9, 2, 3)]
+    #[case::scale_down(0, ScaleAction::Down(2), 0.95, 2, 3)]
+    #[tokio::test]
+    async fn test_io_counter_reset_during_validation_keeps_failure_streak(
+        #[case] validation_polls: u64,
+        #[case] applied: ScaleAction,
+        #[case] per_thread_util: f64,
+        #[case] failed_ups: u32,
+        #[case] failed_downs: u32,
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before a LUN detach removes part of the lifetime
+        /// total.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count once that LUN's lifetime has left the sum.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        let thread_count = applied.target().unwrap();
+        // Arrange: a scale action waiting for its IOPS check, with failures
+        // already counted.
+        let engine = counter_reset_engine(2, validation_polls);
+        let t0 = Instant::now();
+        let t_apply = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+        engine
+            .on_applied(
+                &instance.id,
+                AppliedOutcome::Success {
+                    action: applied,
+                    prev_thread_count: 4,
+                    prev_io_count_total: IO_BEFORE_DETACH,
+                    applied_at: t_apply,
+                },
+            )
+            .await;
+        {
+            let mut state = engine.state.lock().await;
+            let instance_state = state.get_mut(&instance.id).unwrap();
+            instance_state.consecutive_failed_ups = failed_ups;
+            instance_state.consecutive_failed_downs = failed_downs;
+        }
+
+        // Act: the generation changes during that check.
+        let t_drop = t_apply + Duration::from_secs(1);
+        set_observation(&instance, thread_count, per_thread_util, IO_AFTER_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::None
+        );
+        // Assert: the streaks are neither cleared nor incremented.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(!state.validating);
+        assert!(!state.holding_scale_up);
+        assert_eq!(state.failed_ups, failed_ups);
+        assert_eq!(state.failed_downs, failed_downs);
+    }
+
+    /// Tests that a generation change during post-revert grace leaves the hold
+    /// and its remaining polls in place. Later polls of the same generation
+    /// continue that hold instead of resetting again, and scale-up resumes
+    /// only after the full grace and recovery.
+    #[rstest]
+    #[tokio::test]
+    async fn test_io_counter_reset_during_grace_keeps_the_hold(#[future] instance: Arc<Instance>) {
+        /// Completed-I/O count before a LUN detach removes part of the lifetime
+        /// total.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count once that LUN's lifetime has left the sum.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        // Arrange: a reverted scale-up whose grace poll has not run yet.
+        let engine = counter_reset_engine(2, 0);
+        let t0 = Instant::now();
+        let t_apply = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+        engine
+            .on_applied(
+                &instance.id,
+                AppliedOutcome::Success {
+                    action: ScaleAction::Up(5),
+                    prev_thread_count: 4,
+                    prev_io_count_total: IO_BEFORE_DETACH,
+                    applied_at: t_apply,
+                },
+            )
+            .await;
+        set_observation(&instance, 5, 0.95, IO_BEFORE_DETACH + 1).await;
+        let t_revert = t_apply + Duration::from_secs(1);
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_revert)).await,
+            ScaleAction::Revert(4)
+        );
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert_eq!(state.hold_polls_remaining, Some(1));
+        assert_eq!(state.failed_ups, 1);
+
+        // Act: the generation changes during grace.
+        let t_drop = t_revert + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH).await;
+        set_io_generation(&instance, 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::None
+        );
+        // Assert: grace is still the hold, with the same poll remaining.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(state.holding_scale_up);
+        assert_eq!(state.hold_polls_remaining, Some(1));
+        assert_eq!(state.recovery_window_start, None);
+        assert_eq!(state.window_start_count, None);
+        assert_eq!(state.failed_ups, 1);
+
+        // Act: the next poll is the same generation, so grace advances.
+        let t_grace = t_drop + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_grace)).await,
+            ScaleAction::None
+        );
+        // Assert: this poll spent the remaining grace poll and did not reset.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert_eq!(state.hold_polls_remaining, Some(0));
+        assert_eq!(state.recovery_window_start, None);
+        assert_eq!(state.failed_ups, 1);
+
+        // Act: grace is finished, so recovery anchors on this poll.
+        let t_recovery = t_grace + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH + 1).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_recovery)).await,
+            ScaleAction::None
+        );
+        // Assert: recovery starts at this poll, not at the generation change.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(state.holding_scale_up);
+        assert_eq!(state.hold_polls_remaining, Some(2));
+        assert_eq!(state.recovery_window_start, Some(IO_AFTER_DETACH + 1));
+
+        // Act: the first recovery poll, still busy.
+        let t_mid = t_recovery + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH + 2).await;
+        // Assert: scale-up is still held.
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_mid)).await,
+            ScaleAction::None
+        );
+
+        // Act: the last recovery poll.
+        let t_done = t_mid + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.95, IO_AFTER_DETACH + 3).await;
+        // Assert: the hold ends only now and scales up from the recovery rate.
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_done)).await,
+            ScaleAction::Up(5)
+        );
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert!(!state.holding_scale_up);
+        assert_eq!(state.baseline_iops, 1);
+    }
+
+    /// Tests that a completed-I/O count that falls without a generation change
+    /// still scales from CPU, and the window stays where it was.
+    #[rstest]
+    #[tokio::test]
+    async fn test_io_count_drop_with_same_generation_still_scales(
+        #[future] instance: Arc<Instance>,
+    ) {
+        /// Completed-I/O count before the total falls.
+        const IO_BEFORE_DETACH: u64 = 5;
+        /// Completed-I/O count after the total falls.
+        const IO_AFTER_DETACH: u64 = 1;
+
+        let instance = instance.await;
+        // Arrange: a remembered rate, with utilisation high enough to scale up.
+        let engine = counter_reset_engine(2, 0);
+        let t0 = Instant::now();
+        let t1 = seed_io_window(
+            &engine,
+            &instance,
+            4,
+            IO_BEFORE_DETACH - 1,
+            IO_BEFORE_DETACH,
+            t0,
+        )
+        .await;
+
+        // Act: the count falls and the generation stays 0.
+        let t_drop = t1 + Duration::from_secs(1);
+        set_observation(&instance, 4, 0.9, IO_AFTER_DETACH).await;
+        assert_eq!(
+            engine.evaluate(&instance, &context_at(t_drop)).await,
+            ScaleAction::Up(5)
+        );
+        // Assert: the window is still the one seeded before the drop.
+        let state = io_decision_state(&engine, &instance.id).await;
+        assert_eq!(state.window_start_count, Some(IO_BEFORE_DETACH - 1));
+        assert!(!state.holding_scale_up);
     }
 
     /// Test that backoff doubles from the base, caps at the maximum, never
