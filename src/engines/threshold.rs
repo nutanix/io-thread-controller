@@ -1041,16 +1041,21 @@ mod tests {
         }
     }
 
+    /// Store the current thread count, per-thread CPU utilisation, and
+    /// cumulative completed read count on `instance` for the next engine
+    /// evaluation. Write and other I/O counts are remain the same. This
+    /// function simulates the controller refreshing an instance and getting
+    /// the new state (stats/counters) between two polls.
     async fn set_observation(
         instance: &Arc<Instance>,
         thread_count: u32,
         per_thread_util: f64,
-        io_count: u64,
+        read_io_count: u64,
     ) {
         let mut status = instance.status.write().await;
         status.thread_count = thread_count;
         status.per_thread_util = per_thread_util;
-        status.perf.as_mut().unwrap().read_io_count = io_count;
+        status.perf.as_mut().unwrap().read_io_count = read_io_count;
     }
 
     /// Establish a baseline window of `baseline_iops` ops/sec ending at `t1`.
