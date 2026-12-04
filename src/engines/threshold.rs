@@ -501,6 +501,16 @@ impl ThresholdEngine {
         )
     }
 
+    /// Threads needed to carry `total_load` at the scale-up threshold, at least
+    /// one.
+    ///
+    /// This is `ceil(total_load / scale_up_threshold)`.
+    fn threads_for_load(&self, total_load: f64) -> u32 {
+        (total_load / self.cfg.scale_up_threshold)
+            .ceil()
+            .clamp(1.0, f64::from(u32::MAX)) as u32
+    }
+
     /// Calculate the smallest pool that keeps average load at the up threshold.
     fn scale_down_target(
         &self,
@@ -509,10 +519,7 @@ impl ThresholdEngine {
         min_thread_count: u32,
     ) -> u32 {
         let total_load = per_thread_util * f64::from(thread_count);
-        let required = (total_load / self.cfg.scale_up_threshold)
-            .ceil()
-            .clamp(1.0, f64::from(u32::MAX)) as u32;
-        let target = required.max(min_thread_count);
+        let target = self.threads_for_load(total_load).max(min_thread_count);
         if target >= thread_count {
             return thread_count;
         }
