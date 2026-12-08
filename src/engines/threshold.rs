@@ -435,17 +435,16 @@ impl InstanceState {
         }
     }
 
+
     /// Record a metric generation. A change drops I/O judgements that cross it.
     ///
-    /// Returns whether this sample is a new generation. The first sample is
-    /// stored and is not a change. On a change the applied thread count remains
-    /// as-is: an in-progress validation is discarded without a revert and
-    /// without clearing or incrementing either failure streak, and a
-    /// scale-up hold doesn't start. The baseline window is replaced with
-    /// `sample` and its rate is 0, except during the grace period, where
-    /// only the generation is recorded so recovery can anchor on a later
-    /// sample. An in-progress recovery measurement restarts at `sample` for
-    /// `recovery_polls` without leaving the hold.
+    /// Returns whether this sample is within a new generation. If so, then the IOPS baseline is
+    /// replaced with the new sample. Across the two generations, any post-scale validation is
+    /// aborted early and the new thread count is kept.
+    ///
+    /// If the generation change happens while in a post-revert grace window, the baseline
+    /// measurement is deferred; if within the post-revert measurement window, then the measurement
+    /// period is started with the new baseline for a length of `recovery_polls`.
     fn record_io_generation(
         &mut self,
         generation: u64,
