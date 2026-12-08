@@ -31,4 +31,7 @@ jobs:
             ${{ runner.os }}-${{ matrix.toolchain }}-
       - run: sudo apt-get update
       - run: sudo apt-get install libvirt-dev
+      - run: make CARGO_FMT_FLAGS="--config wrap_comments=true" pre-push
+        if: matrix.toolchain == 'stable'
       - run: make pre-push
+        if: matrix.toolchain != 'stable'

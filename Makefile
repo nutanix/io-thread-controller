@@ -23,7 +23,7 @@ debug:
 release:
 	$(CARGO_BUILD) --release
 
-CARGO_FMT_FLAGS = --config wrap_comments=true
+CARGO_FMT_FLAGS ?=
 CARGO_FMT = cargo fmt --all -- $(CARGO_FMT_FLAGS)
 CARGO_CLIPPY = cargo clippy --all-features --all-targets --tests --locked
 CARGO_CLIPPY_FLAGS = -- -D warnings -D clippy::use_self -W dead_code
