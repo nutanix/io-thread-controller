@@ -1197,7 +1197,7 @@ mod tests {
         );
     }
 
-    /// Helper function that simulates the engine evaluating an Instance between
+    /// Helper function that simulates the engine evaluating an Instance over
     /// two ticks. The starting read I/O count is `start_read_io_count` and
     /// one second later the second sample is `end_read_io_count`.
     /// Per-thread utilisation is [`ThresholdEngine::holding_util`] for
@@ -1302,7 +1302,7 @@ mod tests {
         }
     }
 
-    /// Creates an engine suitble for the counter-reset tests.
+    /// Creates an engine suitable for the counter-reset tests.
     ///
     /// `sustain_polls` is how many quiet polls a scale-down needs. The tests
     /// need 2, so one idle poll is not enough, and a reverted scale-down would
