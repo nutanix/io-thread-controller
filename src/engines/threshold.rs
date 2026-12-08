@@ -864,21 +864,22 @@ impl ScalingEngine for ThresholdEngine {
 
             // We must return early here for the following reasons:
             //
-            // 1. a scale up/down may legitimately happen but we've just reset the baseline
-            //    to 0 IOPS so the controller use this 0 IOPS as the baseline for
-            //    validation, which is wrong.
-            // 2. If the instance was establishing a new baseline after a failed scale up,
-            //    record_io_generation() will have reset the recovery window but
-            //    advance_post_revert_up_hold() will decrease the polls_remaining in this
-            //    poll while it's supposed to do so in the next one (we'll do one less poll
-            //    than expected if we don't return here). (We could add 1 to polls_remaining
-            //    to account for the extra decrement, but we still have to return for case
+            // 1. a scale up/down may legitimately happen but we've just reset
+            //    the baseline to 0 IOPS so the controller use this 0 IOPS as
+            //    the baseline for validation, which is wrong.
+            // 2. If the instance was establishing a new baseline after a failed
+            //    scale up, record_io_generation() will have reset the recovery
+            //    window but advance_post_revert_up_hold() will decrease the
+            //    polls_remaining in this poll while it's supposed to do so in
+            //    the next one (we'll do one less poll than expected if we don't
+            //    return here). (We could add 1 to polls_remaining to account
+            //    for the extra decrement, but we still have to return for case
             //    1.)
             //
-            // If the instance was in the grace period after a reverted scale up, by
-            // returning early we effectively give it one extra poll, which is
-            // harmless. FIXME even though it's harmless it may make reasoning
-            // trickier, considering fixing it.
+            // If the instance was in the grace period after a reverted scale
+            // up, by returning early we effectively give it one extra poll,
+            // which is harmless. FIXME even though it's harmless it may make
+            // reasoning trickier, considering fixing it.
             return ScaleAction::None;
         }
 
@@ -1220,8 +1221,9 @@ mod tests {
         engine.on_instance_added(instance).await;
 
         let steady_util = engine.holding_util(thread_count);
-        // The first total is only a start. One second later the engine subtracts
-        // it from the second total and remembers that completed-read rate.
+        // The first total is only a start. One second later the engine
+        // subtracts it from the second total and remembers that completed-read
+        // rate.
         set_observation(instance, thread_count, steady_util, start_read_io_count).await;
         assert_eq!(
             engine.evaluate(instance, &context_at(t0)).await,
@@ -1705,7 +1707,8 @@ mod tests {
         .await;
         let t_drop = t1 + Duration::from_secs(1);
 
-        // Act: the generation changes and the completed-read count goes backwards.
+        // Act: the generation changes and the completed-read count goes
+        // backwards.
         set_observation(&instance, 4, 0.9, IO_AFTER_DETACH).await;
         set_io_generation(&instance, 1).await;
         assert_eq!(
@@ -1791,7 +1794,8 @@ mod tests {
             )
             .await;
 
-        // Act: the generation changes and the completed-read count goes backwards.
+        // Act: the generation changes and the completed-read count goes
+        // backwards.
         let t_drop = t_apply + Duration::from_secs(1);
         set_observation(&instance, thread_count, per_thread_util, IO_AFTER_DETACH).await;
         set_io_generation(&instance, 1).await;
@@ -1899,7 +1903,8 @@ mod tests {
             engine.evaluate(&instance, &context_at(t_drop)).await,
             ScaleAction::None
         );
-        // Assert: scale-up stays held, and the measurement restarts at the new total.
+        // Assert: scale-up stays held, and the measurement restarts at the new
+        // total.
         let state = io_decision_state(&engine, &instance.id).await;
         assert!(state.holding_scale_up);
         assert_eq!(state.hold_polls_remaining, Some(2));
