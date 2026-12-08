@@ -466,11 +466,11 @@ impl InstanceState {
             Some(_) => {
                 self.io_generation = Some(generation);
 
-                // Clear any pending validation. This means that a scale operation under
-                // validation won't be validated and will be kept. However, this
-                // isn't a clear pass: the failure streak is not cleared. This
-                // unverified scale operation may be reverted anyway in the next
-                // poll if needed.
+                // Clear any pending validation. This means that a scale
+                // operation under validation won't be validated and will be
+                // kept. However, this isn't a clear pass: the failure streak is
+                // not cleared. This unverified scale operation may be reverted
+                // anyway in the next poll if needed.
                 self.pending_validation = None;
 
                 match self.post_revert_up_hold {
@@ -480,24 +480,28 @@ impl InstanceState {
                     Some(PostRevertUpHold::Recovery { .. }) => {
                         self.reset_baseline_window(sample);
 
-                        // Restart recovery instead of simply continuing the previous one: I/O
-                        // counts from this poll until the end of the recovery period can be lower
-                        // if a disk was detached and its I/O counters were subtracted from the
-                        // total I/O count. Since the starting and ending I/O counters are
-                        // subtracted at the end of the recovery window to establish the baseline,
-                        // the baseline can come out artificially low. The downside of resetting
-                        // the recovery on each I/O generation changes is that if I/O generation
-                        // changes at least once every recovery_polls the recovery will constantly
-                        // reset and never converge. I/O generation changes (disk attach/detach)
-                        // are extremenly infrequent events so this is probably fine.
+                        // Restart recovery instead of simply continuing the
+                        // previous one: I/O counts from this poll until the end
+                        // of the recovery period can be lower if a disk was
+                        // detached and its I/O counters were subtracted from
+                        // the total I/O count. Since the starting and ending
+                        // I/O counters are subtracted at the end of the
+                        // recovery window to establish the baseline, the
+                        // baseline can come out artificially low. The downside
+                        // of resetting the recovery on each I/O generation
+                        // changes is that if I/O generation changes at least
+                        // once every recovery_polls the recovery will
+                        // constantly reset and never converge. I/O generation
+                        // changes (disk attach/detach) are extremenly
+                        // infrequent events so this is probably fine.
                         self.post_revert_up_hold = Some(PostRevertUpHold::Recovery {
                             polls_remaining: recovery_polls,
                             window_start: sample,
                         });
                     }
 
-                    // If we're in the grace period we're ignoring the baseline anyway, so we don't
-                    // need to update anything.
+                    // If we're in the grace period we're ignoring the baseline
+                    // anyway, so we don't need to update anything.
                     Some(PostRevertUpHold::Grace { .. }) => {}
                 }
                 true
