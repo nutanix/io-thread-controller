@@ -484,14 +484,12 @@ impl InstanceState {
                         // counts from this poll until the end of the recovery period can be lower
                         // if a disk was detached and its I/O counters were subtracted from the
                         // total I/O count. Since the starting and ending I/O counters are
-                        // subtracted at the end of the recovery window to
-                        // establish the baseline, the baseline can come out
-                        // artificially low. The downside of resetting the
-                        // recovery on each I/O generation changes is that if
-                        // I/O generation changes at least once every
-                        // recovery_polls the recovery will constantly reset and never converge.
-                        // I/O generation changes (disk attach/detach) are extremenly infrequent
-                        // events so this is probably fine.
+                        // subtracted at the end of the recovery window to establish the baseline,
+                        // the baseline can come out artificially low. The downside of resetting
+                        // the recovery on each I/O generation changes is that if I/O generation
+                        // changes at least once every recovery_polls the recovery will constantly
+                        // reset and never converge. I/O generation changes (disk attach/detach)
+                        // are extremenly infrequent events so this is probably fine.
                         self.post_revert_up_hold = Some(PostRevertUpHold::Recovery {
                             polls_remaining: recovery_polls,
                             window_start: sample,
@@ -816,7 +814,8 @@ impl ScalingEngine for ThresholdEngine {
                 status.per_thread_util,
                 status.thread_count,
                 perf.map(|perf| perf.total_io_count()).unwrap_or(0),
-                perf.map(|perf| perf.io_generation).unwrap_or(0),
+                perf.map(|perf| perf.io_generation.unwrap_or(0))
+                    .unwrap_or(0),
                 status.throttled_usec_delta > 0,
             )
         };
@@ -845,7 +844,7 @@ impl ScalingEngine for ThresholdEngine {
 
             // We must return early here for the following reasons:
             //
-            // 1. a scale up/down may legitimately happen but we just've reset the baseline
+            // 1. a scale up/down may legitimately happen but we've just reset the baseline
             //    to 0 IOPS so the controller use this 0 IOPS as the baseline for
             //    validation, which is wrong.
             // 2. If the instance was establishing a new baseline after a failed scale up,
@@ -1155,7 +1154,7 @@ mod tests {
     /// are, including the completed-read count written by [`set_observation`].
     async fn set_io_generation(instance: &Arc<Instance>, io_generation: u64) {
         let mut status = instance.status.write().await;
-        status.perf.as_mut().unwrap().io_generation = io_generation;
+        status.perf.as_mut().unwrap().io_generation = Some(io_generation);
     }
 
     /// Establish a baseline window of `baseline_iops` ops/sec ending at `t1`.

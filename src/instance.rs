@@ -567,7 +567,7 @@ pub struct InstancePerfSample {
     pub per_vq_depth: Option<Vec<u64>>,
     /// SCSI-device generation. Frodo increments it when a target's counters
     /// restart. Backends that do not report one leave this at 0.
-    pub io_generation: u64,
+    pub io_generation: Option<u64>,
 }
 
 impl InstancePerfSample {
