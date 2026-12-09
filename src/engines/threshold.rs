@@ -864,15 +864,16 @@ impl ScalingEngine for ThresholdEngine {
 
             // We must return early here for the following reasons:
             //
-            // 1. a scale up/down may legitimately happen but we've just reset the baseline
-            //    to 0 IOPS so the controller use this 0 IOPS as the baseline for
-            //    validation, which is wrong.
-            // 2. If the instance was establishing a new baseline after a failed scale up,
-            //    record_io_generation() will have reset the recovery window but
-            //    advance_post_revert_up_hold() will decrease the polls_remaining in this
-            //    poll while it's supposed to do so in the next one (we'll do one less poll
-            //    than expected if we don't return here). (We could add 1 to polls_remaining
-            //    to account for the extra decrement, but we still have to return for case
+            // 1. a scale up/down may legitimately happen but we've just reset
+            //    the baseline to 0 IOPS so the controller use this 0 IOPS as
+            //    the baseline for validation, which is wrong.
+            // 2. If the instance was establishing a new baseline after a failed
+            //    scale up, record_io_generation() will have reset the recovery
+            //    window but advance_post_revert_up_hold() will decrease the
+            //    polls_remaining in this poll while it's supposed to do so in
+            //    the next one (we'll do one less poll than expected if we don't
+            //    return here). (We could add 1 to polls_remaining to account
+            //    for the extra decrement, but we still have to return for case
             //    1.)
             //
             // If the instance was in the grace period after a reverted scale
